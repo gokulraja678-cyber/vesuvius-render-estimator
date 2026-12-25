@@ -189,6 +189,24 @@ class TestEstimateRenderDownload(unittest.TestCase):
             self.assertEqual(est.exact_wire_bytes, 1200 + 8 * 16 + 4)
             self.assertEqual(est.crc32c_verified, 1)
 
+    def test_densify_quad_centers_catches_interior_chunk(self) -> None:
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed in base python")
+        from estimate_render_download import _densify_quad_centers
+
+        # Corners straddle chunk 0 (x=50) and chunk 2 (x=150), skipping chunk 1 (x=64..127)
+        x = np.array([[50.0, 150.0], [50.0, 150.0]])
+        y = np.array([[10.0, 10.0], [20.0, 20.0]])
+        z = np.array([[10.0, 10.0], [10.0, 10.0]])
+        valid = np.ones((2, 2), dtype=bool)
+        nz = np.ones((2, 2))
+        ny = np.zeros((2, 2))
+        nx = np.zeros((2, 2))
+        _, _, ex, _, _, _ = _densify_quad_centers(z, y, x, valid, nz, ny, nx)
+        self.assertTrue(np.any((ex >= 64.0) & (ex < 128.0)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

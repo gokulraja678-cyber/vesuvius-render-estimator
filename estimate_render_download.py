@@ -453,7 +453,7 @@ def read_exact_sharded_bytes(
     return totals
 
 
-def load_surface_arrays(seg_path: str):
+def load_surface_arrays(seg_path: str, dense_grid: bool = False):
     """Load real `.tifxyz` or portable `.json` surface arrays as (z, y, x, nz, ny, nx)."""
     p = Path(seg_path).expanduser()
     if p.is_file() and p.suffix.lower() == ".json":
@@ -517,16 +517,24 @@ def load_surface_arrays(seg_path: str):
     nz = dx_u * dy_v - dy_u * dx_v
     mag = np.sqrt(nx * nx + ny * ny + nz * nz)
     good_n = valid & (mag > 1e-9)
+    nz_u = np.where(good_n, nz / np.where(good_n, mag, 1.0), 0.0)
+    ny_u = np.where(good_n, ny / np.where(good_n, mag, 1.0), 0.0)
+    nx_u = np.where(good_n, nx / np.where(good_n, mag, 1.0), 0.0)
 
-    return (
-        "numpy",
-        z[valid],
-        y[valid],
-        x[valid],
-        np.where(good_n, nz / np.where(good_n, mag, 1.0), 0.0)[valid],
-        np.where(good_n, ny / np.where(good_n, mag, 1.0), 0.0)[valid],
-        np.where(good_n, nx / np.where(good_n, mag, 1.0), 0.0)[valid],
-    )
+    pz_v, py_v, px_v = z[valid], y[valid], x[valid]
+    nz_v, ny_v, nx_v = nz_u[valid], ny_u[valid], nx_u[valid]
+
+    if dense_grid and z.shape[0] >= 2 and z.shape[1] >= 2:
+        ez, ey, ex, enz, eny, enx = _densify_quad_centers(z, y, x, valid, nz_u, ny_u, nx_u)
+        if ez.size > 0:
+            pz_v = np.concatenate([pz_v, ez])
+            py_v = np.concatenate([py_v, ey])
+            px_v = np.concatenate([px_v, ex])
+            nz_v = np.concatenate([nz_v, enz])
+            ny_v = np.concatenate([ny_v, eny])
+            nx_v = np.concatenate([nx_v, enx])
+
+    return ("numpy", pz_v, py_v, px_v, nz_v, ny_v, nx_v)
 
 
 def collect_touched_chunks_numpy(
@@ -578,6 +586,47 @@ def collect_touched_chunks_numpy(
         cx = rem % stride_y
         touched.add((int(cz), int(cy), int(cx)))
     return touched
+
+
+def _densify_quad_centers(
+    z_grid: Any,
+    y_grid: Any,
+    x_grid: Any,
+    valid: Any,
+    nz_grid: Any,
+    ny_grid: Any,
+    nx_grid: Any,
+) -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Add midpoint & edge-midpoint samples for every valid 2x2 grid quad.
+
+    Prevents downsampled `tifxyz` grids (e.g. `scale=0.05`, ~20 voxels apart) from
+    straddling chunk boundaries without marking the interior chunk.
+    """
+    import numpy as np  # type: ignore
+
+    q_valid = valid[:-1, :-1] & valid[:-1, 1:] & valid[1:, :-1] & valid[1:, 1:]
+    if not np.any(q_valid):
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty, empty, empty, empty
+
+    def _avg_quad(a: Any):
+        c00, c01, c10, c11 = a[:-1, :-1][q_valid], a[:-1, 1:][q_valid], a[1:, :-1][q_valid], a[1:, 1:][q_valid]
+        return np.concatenate([
+            0.25 * (c00 + c01 + c10 + c11),  # center
+            0.5 * (c00 + c01),               # top edge
+            0.5 * (c10 + c11),               # bottom edge
+            0.5 * (c00 + c10),               # left edge
+            0.5 * (c01 + c11),               # right edge
+        ])
+
+    ez, ey, ex = _avg_quad(z_grid), _avg_quad(y_grid), _avg_quad(x_grid)
+    enz, eny, enx = _avg_quad(nz_grid), _avg_quad(ny_grid), _avg_quad(nx_grid)
+    mag = np.sqrt(enz * enz + eny * eny + enx * enx)
+    good = mag > 1e-9
+    enz = np.where(good, enz / np.where(good, mag, 1.0), 0.0)
+    eny = np.where(good, eny / np.where(good, mag, 1.0), 0.0)
+    enx = np.where(good, enx / np.where(good, mag, 1.0), 0.0)
+    return ez, ey, ex, enz, eny, enx
 
 
 def count_cached_chunks(
@@ -651,9 +700,10 @@ def estimate_render_download(
     sample_head: int = 0,
     read_shard_index: bool = False,
     workers: int = 8,
+    dense_grid: bool = False,
 ) -> RenderEstimate:
     meta = load_zarr_meta(volume, group_idx=group_idx)
-    loaded = load_surface_arrays(segmentation)
+    loaded = load_surface_arrays(segmentation, dense_grid=dense_grid)
     if loaded[0] == "numpy":
         _, pz, py, px, nz, ny, nx = loaded
         touched = collect_touched_chunks_numpy(
@@ -855,6 +905,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Fetch ONLY tiny Zarr v3 shard index tables (CRC32C verified) for exact compressed byte counts",
     )
+    parser.add_argument(
+        "--dense-grid",
+        action="store_true",
+        help="Add quad-center & edge-midpoint samples so downsampled tifxyz grids don't skip interior chunks",
+    )
     parser.add_argument("--workers", type=int, default=8, help="Concurrent shard-index Range requests (default: 8)")
     parser.add_argument("--json", action="store_true", help="Output structured JSON")
     args = parser.parse_args(argv)
@@ -868,6 +923,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sample_head=args.sample_head,
         read_shard_index=args.read_shard_index,
         workers=args.workers,
+        dense_grid=args.dense_grid,
     )
     if args.json:
         print(json.dumps(asdict(est), indent=2))
