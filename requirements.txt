@@ -1,0 +1,5 @@
+# Optional: only needed when reading binary LZW-compressed `.tifxyz` directories
+# without ScrollPrize/villa's `vc_reader` installed.
+numpy>=1.26
+tifffile>=2024.1
+imagecodecs>=2024.1
